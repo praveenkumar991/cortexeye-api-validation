@@ -1,0 +1,16 @@
+{
+  "name": "cna",
+  "application_code": "8",
+  "timeline_type": "std",
+  "screen_name": "Overview",
+  "verify_tls": false,
+  "kpi_category_exclusions": {
+    "default": ["Weather Metrics", "Planned Metrics"],
+    "map": ["Planned Metrics"]
+  },
+  "hosts": {
+    "prod": "https://cna.cortexeye.iaproducts.ai",
+    "uat": "https://cna.uat.cortexeye.iaproducts.ai",
+    "devs": "https://cna.devs.cortexeye.iaproducts.ai"
+  }
+}

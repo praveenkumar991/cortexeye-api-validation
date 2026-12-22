@@ -1,0 +1,14 @@
+{
+  "name": "allsaints",
+  "application_code": "8",
+  "timeline_type": "std",
+  "screen_name": "Overview",
+  "verify_tls": false,
+  "kpi_category_exclusions": {
+    "default": ["Weather Metrics", "Planned Metrics"],
+    "map": ["Planned Metrics"]
+  },
+  "hosts": {
+    "prod": "https://allsaints.cortexeye.iaproducts.ai"
+  }
+}
