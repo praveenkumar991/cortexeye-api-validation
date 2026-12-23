@@ -104,6 +104,7 @@ class GridComponent(KpiDataComponent):
         super().__init__(client, discovery)
         self._active_fields: tuple[str, ...] = ()
         self._active_column_aggs: tuple[str, ...] = ()
+        self._active_filters_selected = False
         self._baseline_execution: _GridExecution | None = None
 
     def _query_params(self) -> dict[str, Any]:
@@ -255,6 +256,7 @@ class GridComponent(KpiDataComponent):
             payload["filters"]["timeline_hierarchy"] = time_selected
         self._active_fields = tuple(all_axis)
         self._active_column_aggs = tuple(columns)
+        self._active_filters_selected = bool(config.selected_filters)
         return payload
 
     def build_payload(
@@ -327,9 +329,10 @@ class GridComponent(KpiDataComponent):
             if isinstance(row, dict) and not isinstance(row.get("kpi_formula_description"), dict)
         ]
         if not rows:
-            status: Status = "warn" if lenient else "fail"
+            status: Status = "warn" if self._active_filters_selected else "fail"
             checks.append(CheckResult("response_shape", status, "grid returned no rows"))
-            return checks, None
+            checks.append(self._check_compare_periods(set(), compare_periods))
+            return checks, []
         checks.append(CheckResult("response_shape", "pass", f"rows={len(rows)}"))
         grid_metadata = payload.get("grid_metadata")
         if isinstance(grid_metadata, dict) and all(
@@ -371,6 +374,7 @@ class GridComponent(KpiDataComponent):
         periods_seen: set[str] = set()
         calc_seen: set[str] = set()
         for row_index, row in enumerate(rows):
+            is_detail = row.get("_row_type", "detail") == "detail"
             timeline = row.get("timeline")
             if timeline is not None and not isinstance(timeline, dict):
                 invalid.append(f"row{row_index}.timeline")
@@ -389,7 +393,8 @@ class GridComponent(KpiDataComponent):
                 invalid.append(f"row{row_index}.compare_timelines")
                 compares = {}
             for period, values in (compares or {}).items():
-                periods_seen.add(period)
+                if is_detail:
+                    periods_seen.add(period)
                 if not isinstance(values, dict):
                     invalid.append(f"row{row_index}.{period}")
                     continue
@@ -473,6 +478,7 @@ class GridComponent(KpiDataComponent):
             )
         else:
             checks.append(CheckResult("values_numeric", "pass", f"{len(rows)} row(s) numeric"))
+        checks.append(self._check_compare_periods(periods_seen, compare_periods))
         required_calcs = [
             item
             for item in (
@@ -488,20 +494,47 @@ class GridComponent(KpiDataComponent):
             calc_status = "pass"
             calc_detail = f"seen={','.join(sorted(calc_seen)) or 'none'}"
         checks.append(CheckResult("calculation_fields", calc_status, calc_detail))
-        checks.extend(self._validate_calculations(rows, detail_rows, payload, expected_kpis, compare_periods))
+        checks.extend(self._validate_calculations(rows, detail_rows, expected_kpis, compare_periods))
+        checks.extend(
+            self._validate_percentage_contributions(
+                rows, detail_rows, payload, expected_kpis, compare_periods
+            )
+        )
         return checks, detail_rows
+
+    def _check_compare_periods(
+        self, periods_seen: set[str], compare_periods: list[str]
+    ) -> CheckResult:
+        if not compare_periods:
+            return CheckResult("compare_timelines_seen", "pass", "no compare periods configured")
+        nullable = self._nullable_periods()
+        missing = [period for period in compare_periods if period not in periods_seen]
+        required_missing = [period for period in missing if period not in nullable]
+        optional_missing = [period for period in missing if period in nullable]
+        seen = ",".join(sorted(periods_seen)) or "none"
+        if required_missing:
+            status: Status = "warn" if self._active_filters_selected else "fail"
+            detail = f"missing periods: {', '.join(required_missing)}"
+            if optional_missing:
+                detail += f"; optional omitted: {', '.join(optional_missing)}"
+            return CheckResult("compare_timelines_seen", status, detail)
+        if optional_missing:
+            return CheckResult(
+                "compare_timelines_seen",
+                "pass",
+                f"periods={seen}; optional omitted: {','.join(optional_missing)}",
+            )
+        return CheckResult("compare_timelines_seen", "pass", f"periods={seen}")
 
     def _validate_calculations(
         self,
         rows: list[dict[str, Any]],
         detail_rows: list[dict[str, Any]],
-        payload: dict[str, Any],
         expected_kpis: list[str],
         compare_periods: list[str],
     ) -> list[CheckResult]:
         checks: list[CheckResult] = []
         mismatches: list[str] = []
-        contributions_checked = 0
         for row_index, row in enumerate(detail_rows):
             timeline = row.get("timeline") if isinstance(row.get("timeline"), dict) else {}
             compares = row.get("compare_timelines") if isinstance(row.get("compare_timelines"), dict) else {}
@@ -551,82 +584,12 @@ class GridComponent(KpiDataComponent):
                                         mismatches.append(
                                             f"row{row_index}.{period}.{kpi} pct_dev={pct_val} expected={expected_pct}"
                                         )
-        grid_meta = payload.get("grid_metadata") if isinstance(payload.get("grid_metadata"), dict) else {}
-        total_rows = grid_meta.get("total_rows")
-        total_columns = grid_meta.get("total_columns")
-        complete = (
-            is_count(total_rows)
-            and is_count(total_columns)
-            and total_rows * total_columns == len(detail_rows)
-        )
-        column_aggs = self._active_column_aggs
-        if complete and column_aggs:
-            totals: dict[tuple[tuple[Any, ...], str, str], float] = {}
-            global_totals: dict[tuple[str, str], float] = {}
-            for row in detail_rows:
-                group = tuple(row.get(attr) for attr in column_aggs)
-                for kpi in expected_kpis:
-                    for period in ["ty", *compare_periods]:
-                        if period == "ty":
-                            value = (row.get("timeline") or {}).get(kpi)
-                        else:
-                            value = ((row.get("compare_timelines") or {}).get(period) or {}).get(kpi)
-                        if is_finite_number(value):
-                            key = (group, period, kpi)
-                            totals[key] = totals.get(key, 0.0) + float(value)
-                            global_key = (period, kpi)
-                            global_totals[global_key] = global_totals.get(global_key, 0.0) + float(value)
-            for row_index, row in enumerate(detail_rows):
-                group = tuple(row.get(attr) for attr in column_aggs)
-                contributions = (
-                    row.get("percentage_contributions")
-                    if isinstance(row.get("percentage_contributions"), dict)
-                    else {}
-                )
-                for period, values in contributions.items():
-                    if not isinstance(values, dict):
-                        continue
-                    for kpi in expected_kpis:
-                        contrib = values.get(kpi)
-                        if not is_finite_number(contrib):
-                            continue
-                        if period == "ty":
-                            actual = (row.get("timeline") or {}).get(kpi)
-                        else:
-                            actual = (((row.get("compare_timelines") or {}).get(period)) or {}).get(kpi)
-                        if not is_finite_number(actual):
-                            continue
-                        expected_candidates: list[float] = []
-                        group_total = totals.get((group, period, kpi), 0.0)
-                        if group_total != 0.0:
-                            expected_candidates.append(float(actual) / group_total * 100.0)
-                        global_total = global_totals.get((period, kpi), 0.0)
-                        if global_total != 0.0:
-                            expected_candidates.append(float(actual) / global_total * 100.0)
-                        if not expected_candidates:
-                            continue
-                        contributions_checked += 1
-                        if not any(
-                            math.isclose(
-                                float(contrib),
-                                candidate,
-                                rel_tol=TOLERANCE_REL,
-                                abs_tol=TOLERANCE_ABS,
-                            )
-                            for candidate in expected_candidates
-                        ):
-                            if len(mismatches) < MAX_MISMATCHES_SHOWN:
-                                mismatches.append(
-                                    f"row{row_index}.{period}.{kpi} contribution={contrib} "
-                                    f"expected={expected_candidates[0]}"
-                                )
         if mismatches:
             checks.append(
                 CheckResult(
                     "calculation_math",
                     "fail",
-                    f"checked_rows={len(detail_rows)} contributions_checked={contributions_checked}; "
-                    + "; ".join(mismatches[:MAX_MISMATCHES_SHOWN]),
+                    f"checked_rows={len(detail_rows)}; " + "; ".join(mismatches[:MAX_MISMATCHES_SHOWN]),
                 )
             )
         else:
@@ -634,10 +597,154 @@ class GridComponent(KpiDataComponent):
                 CheckResult(
                     "calculation_math",
                     "pass",
-                    f"rows={len(rows)} contributions_checked={contributions_checked}",
+                    f"rows={len(rows)} checked_rows={len(detail_rows)}",
                 )
             )
         return checks
+
+    @staticmethod
+    def _period_value(row: dict[str, Any], period: str, kpi: str) -> Any:
+        if period == "ty":
+            mapping = row.get("timeline")
+            return mapping.get(kpi) if isinstance(mapping, dict) else None
+        compares = row.get("compare_timelines")
+        if not isinstance(compares, dict):
+            return None
+        mapping = compares.get(period)
+        return mapping.get(kpi) if isinstance(mapping, dict) else None
+
+    @staticmethod
+    def _contribution_value(row: dict[str, Any], period: str, kpi: str) -> Any:
+        contributions = row.get("percentage_contributions")
+        if not isinstance(contributions, dict):
+            return None
+        values = contributions.get(period)
+        return values.get(kpi) if isinstance(values, dict) else None
+
+    def _validate_percentage_contributions(
+        self,
+        rows: list[dict[str, Any]],
+        detail_rows: list[dict[str, Any]],
+        payload: dict[str, Any],
+        expected_kpis: list[str],
+        compare_periods: list[str],
+    ) -> list[CheckResult]:
+        catalog = self.discovery.kpis()
+        eligible_kpis = [
+            kpi
+            for kpi in expected_kpis
+            if (info := catalog.by_key.get(kpi)) is not None
+            and info.perc_contribution_flag is True
+        ]
+        if not eligible_kpis:
+            return [
+                CheckResult(
+                    "percentage_contributions",
+                    "pass",
+                    "no requested KPIs with perc_contribution_flag=true",
+                )
+            ]
+        periods = ["ty", *compare_periods]
+        contribution_data = any(
+            is_finite_number(self._contribution_value(row, period, kpi))
+            for row in rows
+            for period in periods
+            for kpi in eligible_kpis
+        )
+        if not contribution_data:
+            return [
+                CheckResult(
+                    "percentage_contributions",
+                    "pass",
+                    "no contribution data returned; checked=0 unchecked=0",
+                )
+            ]
+        periods_per_row = len(eligible_kpis) * len(periods)
+        unchecked = {
+            "null value": 0,
+            "missing contribution": 0,
+            "zero total": 0,
+            "incomplete grid": 0,
+            "subtotal/grand total row": 0,
+        }
+        non_detail_rows = [
+            row for row in rows if row.get("_row_type", "detail") != "detail"
+        ]
+        unchecked["subtotal/grand total row"] = len(non_detail_rows) * periods_per_row
+        grid_meta = payload.get("grid_metadata") if isinstance(payload.get("grid_metadata"), dict) else {}
+        total_rows = grid_meta.get("total_rows")
+        total_columns = grid_meta.get("total_columns")
+        column_aggs = self._active_column_aggs
+        complete = (
+            is_count(total_rows)
+            and is_count(total_columns)
+            and total_rows * total_columns == len(detail_rows)
+            and bool(column_aggs)
+        )
+        checked = 0
+        mismatch_count = 0
+        mismatches: list[str] = []
+        if not complete:
+            unchecked["incomplete grid"] = len(detail_rows) * periods_per_row
+        else:
+            totals: dict[tuple[tuple[Any, ...], str, str], float] = {}
+            for row in detail_rows:
+                group = tuple(row.get(attr) for attr in column_aggs)
+                for kpi in eligible_kpis:
+                    for period in periods:
+                        value = self._period_value(row, period, kpi)
+                        if is_finite_number(value):
+                            key = (group, period, kpi)
+                            totals[key] = totals.get(key, 0.0) + float(value)
+            for row_index, row in enumerate(detail_rows):
+                group = tuple(row.get(attr) for attr in column_aggs)
+                for kpi in eligible_kpis:
+                    for period in periods:
+                        contribution = self._contribution_value(row, period, kpi)
+                        if not is_finite_number(contribution):
+                            unchecked["missing contribution"] += 1
+                            continue
+                        actual = self._period_value(row, period, kpi)
+                        if not is_finite_number(actual):
+                            unchecked["null value"] += 1
+                            continue
+                        total = totals.get((group, period, kpi), 0.0)
+                        if not math.isfinite(total) or total == 0.0:
+                            unchecked["zero total"] += 1
+                            continue
+                        expected = float(actual) / total * 100.0
+                        checked += 1
+                        if not math.isclose(
+                            float(contribution),
+                            expected,
+                            rel_tol=TOLERANCE_REL,
+                            abs_tol=TOLERANCE_ABS,
+                        ):
+                            mismatch_count += 1
+                            if len(mismatches) < MAX_MISMATCHES_SHOWN:
+                                mismatches.append(
+                                    f"row{row_index}.{period}.{kpi} "
+                                    f"contribution={contribution} expected={expected}"
+                                )
+        reasons = ", ".join(f"{reason}={count}" for reason, count in unchecked.items())
+        detail = (
+            f"eligible_kpis={','.join(eligible_kpis)} checked={checked} "
+            f"mismatches={mismatch_count} unchecked={sum(unchecked.values())} ({reasons})"
+        )
+        if not complete:
+            detail += (
+                f"; grid incomplete: total_rows={total_rows} total_columns={total_columns} "
+                f"detail_rows={len(detail_rows)} column_fields={len(column_aggs)}"
+            )
+        if mismatches:
+            detail += "; " + "; ".join(mismatches)
+        if mismatch_count:
+            status: Status = "fail"
+        elif not complete:
+            status = "warn"
+        else:
+            status = "pass"
+        return [CheckResult("percentage_contributions", status, detail)]
 
     def _reference_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
         display = copy.deepcopy(payload.get("display_metadata") or {})
@@ -694,17 +801,49 @@ class GridComponent(KpiDataComponent):
                 )
             ]
         ref_payload = response.payload if isinstance(response.payload, dict) else {}
+        raw_data = ref_payload.get("data")
+        if not isinstance(raw_data, list):
+            return [
+                CheckResult(
+                    "grid_vs_tiles",
+                    "fail",
+                    "tiles reference returned invalid data (expected list)",
+                )
+            ]
         ref_rows = [
             row
-            for row in ref_payload.get("data", [])
+            for row in raw_data
             if isinstance(row, dict)
             and not isinstance(row.get("kpi_formula_description"), dict)
             and row.get("_row_type", "detail") == "detail"
         ]
-        if not ref_rows:
-            return [CheckResult("grid_vs_tiles", "fail", "tiles reference returned no rows")]
         attrs = tuple(self._active_fields)
         grid_detail = [row for row in grid_rows if row.get("_row_type", "detail") == "detail"]
+        if not grid_detail and not ref_rows:
+            status: Status = "warn" if self._active_filters_selected else "fail"
+            return [
+                CheckResult(
+                    "grid_vs_tiles",
+                    status,
+                    "grid and tiles both returned no rows",
+                )
+            ]
+        if not grid_detail:
+            return [
+                CheckResult(
+                    "grid_vs_tiles",
+                    "fail",
+                    f"grid returned no rows; tiles returned {len(ref_rows)} row(s)",
+                )
+            ]
+        if not ref_rows:
+            return [
+                CheckResult(
+                    "grid_vs_tiles",
+                    "fail",
+                    f"tiles returned no rows; grid returned {len(grid_detail)} row(s)",
+                )
+            ]
         grid_map = {self._row_map_key(row, attrs): row for row in grid_detail}
         ref_map = {self._row_map_key(row, attrs): row for row in ref_rows}
         keys = list(dict.fromkeys([*grid_map, *ref_map]))

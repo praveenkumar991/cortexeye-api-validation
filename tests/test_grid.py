@@ -13,6 +13,15 @@ class _AppConfig:
 
 
 class _Discovery:
+    def __init__(
+        self,
+        *,
+        compare_periods: tuple[str, ...] = ("ly",),
+        contribution_flags: dict[str, bool] | None = None,
+    ) -> None:
+        self._compare_periods = compare_periods
+        self._contribution_flags = contribution_flags or {"sales": True, "quantity": True}
+
     def application_config(self) -> _AppConfig:
         return _AppConfig()
 
@@ -24,7 +33,7 @@ class _Discovery:
                 "start_date_id": "2026-03-05",
                 "end_date_id": "2026-12-21",
             },
-            [{"period_type": "ly", "timeline": {}}],
+            [{"period_type": period, "timeline": {}} for period in self._compare_periods],
         )
 
     def filters(self) -> FilterCatalog:
@@ -42,7 +51,16 @@ class _Discovery:
         keys = ["sales", "quantity"]
         return KpiCatalog(
             categories={"Sales": keys},
-            by_key={key: KpiInfo(key, key, "Sales", True, {}) for key in keys},
+            by_key={
+                key: KpiInfo(
+                    key,
+                    key,
+                    "Sales",
+                    self._contribution_flags.get(key),
+                    {},
+                )
+                for key in keys
+            },
         )
 
     def cross_filters(self, selected=None) -> dict:
@@ -60,10 +78,23 @@ class _Discovery:
         return {"gender": ["Female", "Male"], "s0_name": ["North", "South"]}
 
 
+_UNSET = object()
+
+
 class _FakeClient:
-    def __init__(self, mismatch: bool = False) -> None:
+    def __init__(
+        self,
+        mismatch: bool = False,
+        *,
+        grid_data: Any = _UNSET,
+        grid_metadata: dict[str, Any] | None = None,
+        tiles_data: Any = _UNSET,
+    ) -> None:
         self.payloads: list[dict[str, Any]] = []
         self.mismatch = mismatch
+        self.grid_data = grid_data
+        self.grid_metadata = grid_metadata
+        self.tiles_data = tiles_data
 
     def post(
         self,
@@ -90,35 +121,42 @@ class _FakeClient:
             kpi: (actual[kpi] - compare[kpi]) / abs(compare[kpi]) * 100.0
             for kpi in kpis
         }
-        if body.get("component") == "grid":
-            row["timeline"] = actual
-            row["compare_timelines"] = {"ly": compare}
-            row["absolute_deviations"] = {"ly": abs_dev}
-            row["percentage_deviations"] = {"ly": pct_dev}
+        periods = [
+            str(item.get("period_type"))
+            for item in ((body.get("filters") or {}).get("compare_timelines") or [])
+            if isinstance(item, dict) and item.get("period_type")
+        ]
+        row["timeline"] = actual
+        if periods:
+            row["compare_timelines"] = {period: compare for period in periods}
+            row["absolute_deviations"] = {period: abs_dev for period in periods}
+            row["percentage_deviations"] = {period: pct_dev for period in periods}
             row["percentage_contributions"] = {
                 "ty": {kpi: 100.0 for kpi in kpis},
-                "ly": {kpi: 100.0 for kpi in kpis},
-            }
-            row["_row_type"] = "detail"
-            payload = {
-                "data": [row],
-                "grid_metadata": {"total_rows": 1, "total_columns": 1},
+                **{period: {kpi: 100.0 for kpi in kpis} for period in periods},
             }
         else:
-            row["timeline"] = actual
-            row["compare_timelines"] = {"ly": compare}
-            row["absolute_deviations"] = {"ly": abs_dev}
-            row["percentage_deviations"] = {"ly": pct_dev}
-            row["percentage_contributions"] = {
-                "ty": {kpi: 100.0 for kpi in kpis},
-                "ly": {kpi: 100.0 for kpi in kpis},
-            }
-            payload = {"data": [row]}
+            row["percentage_contributions"] = {"ty": {kpi: 100.0 for kpi in kpis}}
+        if body.get("component") == "grid":
+            row["_row_type"] = "detail"
+            data = [row] if self.grid_data is _UNSET else self.grid_data
+            metadata = (
+                self.grid_metadata
+                if self.grid_metadata is not None
+                else {"total_rows": 1, "total_columns": 1}
+            )
+            payload = {"data": data, "grid_metadata": metadata}
+        else:
+            data = [row] if self.tiles_data is _UNSET else self.tiles_data
+            payload = {"data": data}
         return ApiResponse(status_code=200, elapsed_ms=1.0, payload=payload, text="")
 
 
-def _component(client: _FakeClient | None = None) -> GridComponent:
-    return GridComponent(client or _FakeClient(), _Discovery())
+def _component(
+    client: _FakeClient | None = None,
+    discovery: _Discovery | None = None,
+) -> GridComponent:
+    return GridComponent(client or _FakeClient(), discovery or _Discovery())
 
 
 def test_grid_fields_are_dynamic_and_include_time_fields() -> None:
@@ -230,3 +268,305 @@ def test_grid_bad_deviation_math_fails() -> None:
         timeline_payload=payload["filters"]["timeline"],
     )
     assert any(check.name == "calculation_math" and check.status == "fail" for check in checks)
+
+
+def _single_row(**overrides: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "l0_name": "A",
+        "master_cpy_country": "A",
+        "timeline": {"sales": 100.0},
+        "_row_type": "detail",
+    }
+    row.update(overrides)
+    return row
+
+
+def _grid_config(
+    *,
+    kpis: tuple[str, ...] = ("sales",),
+    selected_filters: dict[str, tuple[Any, ...]] | None = None,
+) -> GridConfig:
+    return GridConfig(
+        rows=("l0_name",),
+        columns=("master_cpy_country",),
+        kpis=kpis,
+        selected_filters=selected_filters or {},
+    )
+
+
+def _check(execution: Any, name: str) -> Any:
+    return next(check for check in execution.checks if check.name == name)
+
+
+def test_grid_missing_compare_period_without_filters_fails_even_when_tiles_omits_it() -> None:
+    row = _single_row()
+    client = _FakeClient(
+        grid_data=[row],
+        tiles_data=[row],
+        grid_metadata={"total_rows": 1, "total_columns": 1},
+    )
+    execution = _component(client)._execute(_grid_config())
+    assert execution.status == "fail"
+    assert _check(execution, "compare_timelines_seen").status == "fail"
+
+
+def test_grid_missing_compare_period_with_filters_warns() -> None:
+    row = _single_row()
+    client = _FakeClient(
+        grid_data=[row],
+        tiles_data=[row],
+        grid_metadata={"total_rows": 1, "total_columns": 1},
+    )
+    execution = _component(client)._execute(
+        _grid_config(selected_filters={"gender": ("Female",)})
+    )
+    assert execution.status == "warn"
+    assert _check(execution, "compare_timelines_seen").status == "warn"
+
+
+def test_grid_missing_plan_period_is_optional() -> None:
+    row = _single_row(compare_timelines={"ly": {"sales": 80.0}})
+    client = _FakeClient(
+        grid_data=[row],
+        tiles_data=[row],
+        grid_metadata={"total_rows": 1, "total_columns": 1},
+    )
+    discovery = _Discovery(compare_periods=("ly", "planned"))
+    execution = _component(client, discovery)._execute(_grid_config())
+    assert execution.status == "pass"
+    check = _check(execution, "compare_timelines_seen")
+    assert check.status == "pass"
+    assert "optional omitted" in check.detail
+
+
+def test_grid_empty_with_tiles_data_fails_without_filters() -> None:
+    client = _FakeClient(
+        grid_data=[],
+        grid_metadata={"total_rows": 0, "total_columns": 0},
+        tiles_data=[_single_row()],
+    )
+    execution = _component(client)._execute(_grid_config())
+    assert len(client.payloads) == 2
+    assert execution.status == "fail"
+    assert _check(execution, "grid_vs_tiles").status == "fail"
+
+
+def test_grid_empty_with_tiles_data_fails_with_filters() -> None:
+    client = _FakeClient(
+        grid_data=[],
+        grid_metadata={"total_rows": 0, "total_columns": 0},
+        tiles_data=[_single_row()],
+    )
+    execution = _component(client)._execute(
+        _grid_config(selected_filters={"gender": ("Female",)})
+    )
+    assert len(client.payloads) == 2
+    assert execution.status == "fail"
+    assert _check(execution, "grid_vs_tiles").status == "fail"
+
+
+def test_grid_empty_and_empty_tiles_warns_with_filters() -> None:
+    client = _FakeClient(
+        grid_data=[],
+        grid_metadata={"total_rows": 0, "total_columns": 0},
+        tiles_data=[],
+    )
+    execution = _component(client)._execute(
+        _grid_config(selected_filters={"gender": ("Female",)})
+    )
+    assert len(client.payloads) == 2
+    assert execution.status == "warn"
+    assert _check(execution, "response_shape").status == "warn"
+    assert _check(execution, "grid_vs_tiles").status == "warn"
+
+
+def test_grid_empty_and_empty_tiles_fails_without_filters() -> None:
+    client = _FakeClient(
+        grid_data=[],
+        grid_metadata={"total_rows": 0, "total_columns": 0},
+        tiles_data=[],
+    )
+    execution = _component(client)._execute(_grid_config())
+    assert len(client.payloads) == 2
+    assert execution.status == "fail"
+    assert _check(execution, "response_shape").status == "fail"
+    assert _check(execution, "grid_vs_tiles").status == "fail"
+
+
+def test_grid_tiles_data_null_fails_without_raising() -> None:
+    execution = _component(_FakeClient(tiles_data=None)).run_baseline()
+    assert execution.status == "fail"
+    check = _check(execution, "grid_vs_tiles")
+    assert check.status == "fail"
+    assert "invalid data" in check.detail
+
+
+def test_grid_wrong_percentage_contribution_fails() -> None:
+    row = _single_row(percentage_contributions={"ty": {"sales": 50.0}})
+    client = _FakeClient(
+        grid_data=[row],
+        tiles_data=[row],
+        grid_metadata={"total_rows": 1, "total_columns": 1},
+    )
+    discovery = _Discovery(compare_periods=())
+    execution = _component(client, discovery)._execute(_grid_config())
+    assert execution.status == "fail"
+    check = _check(execution, "percentage_contributions")
+    assert check.status == "fail"
+    assert "checked=1" in check.detail
+    assert "mismatches=1" in check.detail
+
+
+def test_grid_contribution_matching_only_grand_total_fails() -> None:
+    rows = [
+        _single_row(
+            l0_name="P1",
+            master_cpy_country="A",
+            timeline={"sales": 50.0},
+            percentage_contributions={"ty": {"sales": 50.0}},
+        ),
+        _single_row(
+            l0_name="P2",
+            master_cpy_country="B",
+            timeline={"sales": 50.0},
+            percentage_contributions={"ty": {"sales": 50.0}},
+        ),
+    ]
+    client = _FakeClient(
+        grid_data=rows,
+        tiles_data=rows,
+        grid_metadata={"total_rows": 2, "total_columns": 1},
+    )
+    discovery = _Discovery(compare_periods=())
+    execution = _component(client, discovery)._execute(_grid_config())
+    assert execution.status == "fail"
+    check = _check(execution, "percentage_contributions")
+    assert check.status == "fail"
+    assert "checked=2" in check.detail
+    assert "mismatches=2" in check.detail
+
+
+def test_grid_contribution_mismatch_after_display_limit_is_still_counted() -> None:
+    rows = [
+        _single_row(
+            l0_name=f"P{index}",
+            master_cpy_country="A",
+            timeline={"sales": 10.0},
+            percentage_contributions={"ty": {"sales": 0.0}},
+        )
+        for index in range(8)
+    ]
+    client = _FakeClient(
+        grid_data=rows,
+        tiles_data=rows,
+        grid_metadata={"total_rows": 8, "total_columns": 1},
+    )
+    discovery = _Discovery(compare_periods=())
+    execution = _component(client, discovery)._execute(_grid_config())
+    check = _check(execution, "percentage_contributions")
+    assert check.status == "fail"
+    assert "checked=8" in check.detail
+    assert "mismatches=8" in check.detail
+
+
+def test_grid_contribution_kpi_without_flag_is_skipped() -> None:
+    row = _single_row(
+        timeline={"sales": 100.0, "quantity": 100.0},
+        percentage_contributions={"ty": {"sales": 100.0, "quantity": 5.0}},
+    )
+    client = _FakeClient(
+        grid_data=[row],
+        tiles_data=[row],
+        grid_metadata={"total_rows": 1, "total_columns": 1},
+    )
+    discovery = _Discovery(
+        compare_periods=(),
+        contribution_flags={"sales": True, "quantity": False},
+    )
+    execution = _component(client, discovery)._execute(
+        _grid_config(kpis=("sales", "quantity"))
+    )
+    assert execution.status == "pass"
+    check = _check(execution, "percentage_contributions")
+    assert check.status == "pass"
+    assert "eligible_kpis=sales" in check.detail
+    assert "checked=1" in check.detail
+
+
+def test_grid_incomplete_grid_with_contributions_warns() -> None:
+    row = _single_row(percentage_contributions={"ty": {"sales": 100.0}})
+    client = _FakeClient(
+        grid_data=[row],
+        tiles_data=[row],
+        grid_metadata={"total_rows": 2, "total_columns": 1},
+    )
+    discovery = _Discovery(compare_periods=())
+    execution = _component(client, discovery)._execute(_grid_config())
+    assert execution.status == "warn"
+    check = _check(execution, "percentage_contributions")
+    assert check.status == "warn"
+    assert "incomplete grid=1" in check.detail
+    assert "checked=0" in check.detail
+
+
+def test_grid_no_contribution_data_passes() -> None:
+    row = _single_row()
+    client = _FakeClient(
+        grid_data=[row],
+        tiles_data=[row],
+        grid_metadata={"total_rows": 1, "total_columns": 1},
+    )
+    discovery = _Discovery(compare_periods=())
+    execution = _component(client, discovery)._execute(_grid_config())
+    assert execution.status == "pass"
+    check = _check(execution, "percentage_contributions")
+    assert check.status == "pass"
+    assert "no contribution data returned" in check.detail
+
+
+def test_grid_contribution_unchecked_reasons_are_reported() -> None:
+    rows = [
+        _single_row(
+            l0_name="P1",
+            master_cpy_country="A",
+            timeline={"sales": None},
+            percentage_contributions={"ty": {"sales": 10.0}},
+        ),
+        _single_row(
+            l0_name="P2",
+            master_cpy_country="B",
+            timeline={"sales": 0.0},
+            percentage_contributions={"ty": {"sales": 0.0}},
+        ),
+        _single_row(
+            l0_name="P3",
+            master_cpy_country="A",
+            timeline={"sales": 5.0},
+            percentage_contributions={},
+        ),
+        _single_row(
+            l0_name="Subtotal",
+            master_cpy_country="A",
+            _row_type="subtotal",
+            timeline={"sales": 5.0},
+            percentage_contributions={"ty": {"sales": 100.0}},
+        ),
+    ]
+    client = _FakeClient(
+        grid_data=rows,
+        tiles_data=rows,
+        grid_metadata={"total_rows": 3, "total_columns": 1},
+    )
+    discovery = _Discovery(compare_periods=())
+    execution = _component(client, discovery)._execute(_grid_config())
+    check = _check(execution, "percentage_contributions")
+    assert check.status == "pass"
+    assert "checked=0" in check.detail
+    for reason in (
+        "null value=1",
+        "missing contribution=1",
+        "zero total=1",
+        "incomplete grid=0",
+        "subtotal/grand total row=1",
+    ):
+        assert reason in check.detail
