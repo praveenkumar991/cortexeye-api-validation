@@ -1,6 +1,7 @@
 ---
 description: Read-only reviewer. Reviews changes for correctness, contract/invariant coverage, typing, and missing tests; runs pytest and ruff.
 mode: subagent
+model: openrouter/anthropic/claude-sonnet-5.6
 permission:
   edit: deny
   bash: allow
